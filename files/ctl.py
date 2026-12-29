@@ -27,7 +27,7 @@ def press(c, ch):
 last = None
 while time.time() - T0 < seconds:
     try:
-        c = rd.Conn(); c.log_in()
+        c = rd.Conn(); c.log_in(view=bool(os.environ.get('VIEWONLY')) and n > 0)
     except Exception as e:
         s = repr(e)
         if s != last: log('no session:', s); last = s

@@ -49,7 +49,7 @@ class Conn:
     def send(self, msg):
         self.sock.sendall(enc(msg.SerializeToString()))
 
-    def log_in(self, kind='desktop', my_id='e2eprobe', port=0):
+    def log_in(self, kind='desktop', my_id='e2eprobe', port=0, view=False):
         while True:
             msg = self.recv(20)
             if msg.WhichOneof('union') == 'hash':
@@ -66,6 +66,7 @@ class Conn:
             lr.view_camera.SetInParent()
         elif kind == 'forward':
             lr.port_forward.host = '127.0.0.1'; lr.port_forward.port = port
+        if view: lr.option.disable_keyboard = pb.OptionMessage.Yes
         self.send(pb.Message(login_request=lr))
         while True:
             msg = self.recv(40)

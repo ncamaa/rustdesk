@@ -2,20 +2,56 @@ name: e2e-desktops
 # throwaway: the nightly (master c3ba6f9b8) in KVM guests with real display managers
 on:
   push:
-    branches: ['e2e/linux-relock6']
+    branches: ['e2e/linux-relock7']
 permissions: { contents: read, actions: read }
 jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: h }
+      - uses: actions/checkout@v4
+        with: { ref: "c3ba6f9b8e82266c839e86d104966ec568eb5f5f", path: src, submodules: recursive }
+      - name: build one library per fix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends build-essential clang libclang-dev cmake nasm pkg-config \
+            libgtk-3-dev libxdo-dev libpulse-dev libasound2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libva-dev libvdpau-dev \
+            libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxfixes-dev libxrandr-dev libxtst-dev \
+            libvpx-dev libyuv-dev libopus-dev libaom-dev libpam0g-dev libdbus-1-dev libssl-dev
+          mkdir -p $HOME/pc && printf 'prefix=/usr\nlibdir=${prefix}/lib/x86_64-linux-gnu\nincludedir=${prefix}/include\nName: libyuv\nDescription: libyuv\nVersion: 0\nLibs: -L${libdir} -lyuv\nCflags: -I${includedir}\n' > $HOME/pc/libyuv.pc
+          export PKG_CONFIG_PATH=$HOME/pc
+          rustup toolchain install 1.75 --profile minimal
+          gh run download 52415263031 -R $GITHUB_REPOSITORY -n bridge-artifact -D bridge
+          cp bridge/src/bridge_generated*.rs src/src/
+          mkdir -p out; cd src
+          for d in reset; do
+            git apply ../h/files/$d.diff
+            cargo +1.75 build --locked --release --lib --features flutter,unix-file-copy-paste,drm,drm-wake,linux-pkg-config
+            strip -o ../out/$d.so target/release/liblibrustdesk.so
+            git apply -R ../h/files/$d.diff
+          done
+          ls -l ../out; sha256sum ../out/*
+      - uses: actions/upload-artifact@v4
+        with: { name: libs, path: out, retention-days: 3 }
   t:
+    needs: build
     strategy:
       fail-fast: false
-      matrix: { s: [client-nightly, client-reset] }
+      matrix: { s: [client-reset, idle-reset] }
     name: ${{ matrix.s }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: libs, path: libs, run-id: '52475129901', github-token: '${{ github.token }}' }
+        with: { name: libs, path: libs }
       - env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           set +e
