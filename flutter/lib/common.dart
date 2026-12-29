@@ -1279,22 +1279,25 @@ void msgBox(SessionID sessionId, String type, String title, String text,
           dialogManager.dismissAll();
         }));
   }
-  if (reconnect != null &&
-      title == "Connection Error" &&
-      reconnectTimeout != null) {
+  if (reconnect != null && title == "Connection Error") {
     // `enabled` is used to disable the dialog button once the button is clicked.
     final enabled = true.obs;
-    final button = Obx(() => _CountDownButton(
-          text: 'Reconnect',
-          second: reconnectTimeout,
-          onPressed: enabled.isTrue
-              ? () {
-                  // Disable the button
-                  enabled.value = false;
-                  reconnect(dialogManager, sessionId, false);
-                }
-              : null,
-        ));
+    final button = Obx(() {
+      final onPressed = enabled.isTrue
+          ? () {
+              // Disable the button
+              enabled.value = false;
+              reconnect(dialogManager, sessionId, false);
+            }
+          : null;
+      return reconnectTimeout != null
+          ? _CountDownButton(
+              text: 'Reconnect',
+              second: reconnectTimeout,
+              onPressed: onPressed,
+            )
+          : dialogButton('Reconnect', onPressed: onPressed, isOutline: true);
+    });
     buttons.insert(0, button);
   }
   if (link.isNotEmpty) {

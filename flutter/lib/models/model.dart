@@ -57,6 +57,12 @@ final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
 
+/// Fibonacci delays between automatic reconnects. The last one repeats.
+const kReconnectDelaysSecs = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
+
+/// How long to keep reconnecting automatically after a drop.
+const kReconnectWindow = Duration(hours: 2);
+
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
   Map<String, dynamic> peerInfo = {};
@@ -121,8 +127,11 @@ class FfiModel with ChangeNotifier {
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
-  var _reconnects = 1;
-  DateTime? _offlineReconnectStartTime;
+  var _reconnects = 0;
+  // A timer rather than a start time: on macOS and Linux it does not run during sleep.
+  Timer? _reconnectWindow;
+  AppLifecycleListener? _resumeListener;
+  Worker? _focusWorker;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
   bool _viewOnly = false;
@@ -263,6 +272,7 @@ class FfiModel with ChangeNotifier {
     _inputBlocked = false;
     _timer?.cancel();
     _timer = null;
+    _resetReconnects();
     _androidDocumentPickerActive = false;
     _androidDocumentPickerInterruptedConnection = false;
     resetRestartReconnectState();
@@ -981,10 +991,8 @@ class FfiModel with ChangeNotifier {
       showPrivacyFailedDialog(
           sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
-      var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
-        hasRetry = shouldAutoRetryOnOffline(type, title, text);
-      }
+      final hasRetry = evt['hasRetry'] == 'true' ||
+          (_pi.isSet.isTrue && isUnreachableError(type, title, text));
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     }
   }
@@ -1011,36 +1019,21 @@ class FfiModel with ChangeNotifier {
     reconnect(parent.target!.dialogManager, sessionId, false);
   }
 
-  /// Auto-retry check for "Remote desktop is offline" error.
-  /// returns true to auto-retry, false otherwise.
-  bool shouldAutoRetryOnOffline(
-    String type,
-    String title,
-    String text,
-  ) {
-    if (type == 'error' &&
-        title == 'Connection Error' &&
-        text == 'Remote desktop is offline' &&
-        _pi.isSet.isTrue) {
-      // Auto retry for ~30s (server's peer offline threshold) when controlled peer's account changes
-      // (e.g., signout, switch user, login into OS) causes temporary offline via websocket/tcp connection.
-      // The actual wait may exceed 30s (e.g., 20s elapsed + 16s next retry = 36s), which is acceptable
-      // since the controlled side reconnects quickly after account changes.
-      // Uses time-based check instead of _reconnects count because user can manually retry.
-      // https://github.com/rustdesk/rustdesk/discussions/14048
-      if (_offlineReconnectStartTime == null) {
-        // First offline, record time and start retry
-        _offlineReconnectStartTime = DateTime.now();
-        return true;
-      } else {
-        final elapsed =
-            DateTime.now().difference(_offlineReconnectStartTime!).inSeconds;
-        if (elapsed < 30) {
-          return true;
-        }
-      }
-    }
-    return false;
+  /// The peer or the server could not be reached. `check_if_retry` rejects these texts because
+  /// they contain "failed" or "offline", but trying again can succeed once the network is back
+  /// or the peer is online again, e.g. after its account changes:
+  /// https://github.com/rustdesk/rustdesk/discussions/14048
+  bool isUnreachableError(String type, String title, String text) {
+    if (type != 'error' || title != 'Connection Error') return false;
+    if (text == 'Remote desktop is offline') return true;
+    // The listener of a port forward outlives a failed connection.
+    return desktopType != DesktopType.portForward &&
+        RegExp(r'failed to (connect|make direct connection|secure tcp|look ?up)',
+                caseSensitive: false)
+            .hasMatch(text) &&
+        // These errors can carry a refusal from the server.
+        !RegExp(r'mismatch|handshake|not exist|not allowed', caseSensitive: false)
+            .hasMatch(text);
   }
 
   handleToast(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
@@ -1078,17 +1071,25 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
+    final canReconnect = hasRetry || isUnreachableError(type, title, text);
+    if (hasRetry) {
+      _reconnectWindow ??= Timer(kReconnectWindow, () {});
+      hasRetry = _reconnectWindow!.isActive;
+    }
+    final delay = Duration(
+        seconds: kReconnectDelaysSecs[
+            min(_reconnects, kReconnectDelaysSecs.length - 1)]);
     final noteAllowed = parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
         (title == "Connection Error" || type == "restarting");
-    final showNoteEdit = noteAllowed && !hasRetry;
+    final showNoteEdit = noteAllowed && !canReconnect;
     if (showNoteEdit) {
       await showConnEndAuditDialogCloseCanceled(
           ffi: parent.target!, type: type, title: title, text: text);
       closeConnection();
     } else {
       VoidCallback? onSubmit;
-      if (noteAllowed && hasRetry) {
+      if (noteAllowed && canReconnect) {
         final ffi = parent.target!;
         onSubmit = () async {
           _timer?.cancel();
@@ -1098,22 +1099,74 @@ class FfiModel with ChangeNotifier {
           closeConnection();
         };
       }
-      msgBox(sessionId, type, title, text, link, dialogManager,
-          hasCancel: hasCancel,
-          reconnect: hasRetry ? reconnect : null,
-          reconnectTimeout: hasRetry ? _reconnects : null,
-          onSubmit: onSubmit);
+      if (hasRetry &&
+          _pi.isSet.isTrue &&
+          desktopType != DesktopType.portForward) {
+        _showReconnectingDialog(dialogManager, onSubmit ?? closeConnection);
+        _resumeListener ??= AppLifecycleListener(onResume: _reconnectNow);
+        _focusWorker ??= ever(stateGlobal.isFocused, (bool focused) {
+          if (focused) _reconnectNow();
+        });
+      } else {
+        msgBox(sessionId, type, title, text, link, dialogManager,
+            hasCancel: hasCancel,
+            reconnect: canReconnect ? reconnect : null,
+            reconnectTimeout: hasRetry ? delay.inSeconds : null,
+            onSubmit: onSubmit);
+      }
     }
     _timer?.cancel();
     if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
+      _timer = Timer(delay, () {
         reconnect(dialogManager, sessionId, false);
       });
-      _reconnects *= 2;
+      _reconnects++;
     } else {
-      _reconnects = 1;
-      _offlineReconnectStartTime = null;
+      _resetReconnects();
     }
+  }
+
+  void _resetReconnects() {
+    _reconnects = 0;
+    _reconnectWindow?.cancel();
+    _reconnectWindow = null;
+    _resumeListener?.dispose();
+    _resumeListener = null;
+    _focusWorker?.dispose();
+    _focusWorker = null;
+  }
+
+  /// The user is back, maybe after sleep or on another network: do not wait out the delay.
+  void _reconnectNow() {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed || _timer?.isActive != true) return;
+    _reconnects = 0;
+    reconnect(ffi.dialogManager, sessionId, false);
+  }
+
+  /// A drop of a session that was connected is not an error while it is being reconnected.
+  void _showReconnectingDialog(
+      OverlayDialogManager dialogManager, VoidCallback onClose) {
+    dialogManager.dismissAll();
+    onCancel() {
+      dialogManager.dismissAll();
+      onClose();
+    }
+
+    dialogManager.show(
+      (setState, close, context) => CustomAlertDialog(
+        title: null,
+        content: msgboxContent('connecting', 'Connecting...',
+            'Connection in progress. Please wait.'),
+        actions: [
+          dialogButton('Cancel', onPressed: onCancel, isOutline: true),
+          dialogButton('Reconnect',
+              onPressed: () => reconnect(dialogManager, sessionId, false)),
+        ],
+        onCancel: onCancel,
+      ),
+      tag: '$sessionId-reconnecting',
+    );
   }
 
   void _cancelPendingMonitorRestore() {
@@ -1129,6 +1182,8 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    // A manual reconnect must not be followed by the pending automatic one.
+    _timer?.cancel();
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1429,6 +1484,9 @@ class FfiModel with ChangeNotifier {
     if (isMobile) {
       virtualMouseMode.loadOptions();
     }
+    if (connType != ConnType.defaultConn && connType != ConnType.viewCamera) {
+      _resetReconnects();
+    }
     if (connType == ConnType.fileTransfer) {
       parent.target?.fileModel.onReady();
     } else if (connType == ConnType.terminal) {
@@ -1470,8 +1528,7 @@ class FfiModel with ChangeNotifier {
             () => parent.target?._applyPendingMonitorRestore());
       }
       if (displays.isNotEmpty) {
-        _reconnects = 1;
-        _offlineReconnectStartTime = null;
+        _resetReconnects();
         resetRestartReconnectState();
         waitForFirstImage.value = true;
         isRefreshing = false;
